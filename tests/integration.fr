@@ -1,0 +1,15 @@
+use cfb::{CfbArchive, CfbWriter};
+
+#[test]
+fn integration_cfb_mixed_stream_sizes() {
+    let mut w = CfbWriter::new();
+    let large = vec![0x33u8; 20_000];
+    w.add_stream("meta", b"small stream".to_vec()).unwrap();
+    w.add_stream("blob", large.clone()).unwrap();
+    w.add_stream("z", b"z".to_vec()).unwrap();
+
+    let archive = CfbArchive::parse(&w.finish().unwrap()).unwrap();
+    assert_eq!(archive.stream("meta").unwrap(), b"small stream");
+    assert_eq!(archive.stream("blob").unwrap(), large.as_slice());
+    assert_eq!(archive.stream("z").unwrap(), b"z");
+}

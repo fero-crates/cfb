@@ -1,0 +1,647 @@
+//! Pure-Fero OLE2 Compound File Binary (CFB v3, 512-byte sectors) container reader and writer.
+//!
+//! Supports both mini-streams (`< 4096` bytes) and regular FAT chains (including DIFAT chaining
+//! for large containers), balanced red-black directory trees, and custom UTF-16 stream names as
+//! required by Windows Installer (`.msi`) databases.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use cfb::{CfbArchive, CfbWriter};
+//!
+//! let mut w = CfbWriter::new();
+//! w.add_stream("small", b"hello".to_vec()).unwrap();
+//! w.add_stream("large", vec![0x42u8; 8192]).unwrap();
+//! let bytes = w.finish().unwrap();
+//!
+//! let archive = CfbArchive::parse(&bytes).unwrap();
+//! assert_eq!(archive.stream("small").unwrap(), b"hello");
+//! assert_eq!(archive.stream("large").unwrap().len(), 8192);
+//! ```
+
+#![deny(missing_docs)]
+
+use std::collections::BTreeMap;
+
+use errors::Error;
+
+const CFB_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const SECTOR_SIZE: usize = 512;
+const MINI_SECTOR_SIZE: usize = 64;
+const MINI_STREAM_CUTOFF: usize = 4096;
+
+const DIFSECT: u32 = 0xffff_fffc;
+const FATSECT: u32 = 0xffff_fffd;
+const ENDOFCHAIN: u32 = 0xffff_fffe;
+const FREESECT: u32 = 0xffff_ffff;
+const NOSTREAM: u32 = 0xffff_ffff;
+
+/// Error returned while reading or writing an OLE2 CFB container.
+#[derive(Debug, Error)]
+pub enum CfbError {
+    /// Invalid stream name, corrupted header/FAT, or out-of-bounds sector.
+    #[error("CFB format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for CFB operations.
+pub type Result<T> = std::result::Result<T, CfbError>;
+
+/// Pure-Fero OLE2 Compound File Binary (v3, 512-byte sectors) writer.
+pub struct CfbWriter {
+    root_clsid: [u8; 16],
+    streams: Vec<(Vec<u16>, Vec<u8>)>,
+}
+
+impl CfbWriter {
+    /// Creates an empty CFB v3 writer with an all-zero root CLSID.
+    pub fn new() -> CfbWriter {
+        CfbWriter {
+            root_clsid: [0u8; 16],
+            streams: Vec::new(),
+        }
+    }
+
+    /// Sets the 16-byte mixed-endian CLSID on the root storage entry (e.g. MSI package CLSID).
+    pub fn set_root_clsid(&mut self, clsid: [u8; 16]) {
+        self.root_clsid = clsid;
+    }
+
+    /// Adds a stream with a UTF-8 name (encoded as UTF-16LE in the CFB directory).
+    pub fn add_stream(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        self.add_stream_utf16(utf16, data)
+    }
+
+    /// Adds a stream using raw UTF-16 code units (needed for MSI compressed stream names).
+    pub fn add_stream_utf16(&mut self, name_utf16: Vec<u16>, data: Vec<u8>) -> Result<()> {
+        if name_utf16.is_empty() || name_utf16.len() > 31 {
+            return Err(CfbError::Format(
+                "CFB stream name must be 1..=31 UTF-16 code units".to_string(),
+            ));
+        }
+        self.streams.push((name_utf16, data));
+        Ok(())
+    }
+
+    /// Serializes the CFB v3 container into a byte vector.
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        self.streams.sort_by(|a, b| cmp_cfb_name(&a.0, &b.0));
+
+        // 1. Build Mini-Stream and MiniFAT for streams smaller than 4096 bytes.
+        let mut mini_stream: Vec<u8> = Vec::new();
+        let mut mini_fat: Vec<u32> = Vec::new();
+        let mut stream_locs: Vec<(u32, u32, bool)> =
+            vec![(ENDOFCHAIN, 0, true); self.streams.len()];
+
+        for (i, (_, data)) in self.streams.iter().enumerate() {
+            if data.is_empty() {
+                stream_locs[i] = (ENDOFCHAIN, 0, true);
+            } else if data.len() < MINI_STREAM_CUTOFF {
+                let start_ms = mini_fat.len() as u32;
+                let n_ms = data.len().div_ceil(MINI_SECTOR_SIZE);
+                for k in 0..n_ms {
+                    let next = if k + 1 == n_ms {
+                        ENDOFCHAIN
+                    } else {
+                        start_ms + (k as u32) + 1
+                    };
+                    mini_fat.push(next);
+                }
+                mini_stream.extend_from_slice(data);
+                let rem = mini_stream.len() % MINI_SECTOR_SIZE;
+                if rem != 0 {
+                    mini_stream.resize(mini_stream.len() + (MINI_SECTOR_SIZE - rem), 0);
+                }
+                stream_locs[i] = (start_ms, data.len() as u32, true);
+            }
+        }
+
+        // 2. Allocate regular 512-byte sectors.
+        let mut sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+        let mut fat: Vec<u32> = Vec::new();
+
+        let mut alloc_chain = |data: &[u8]| -> u32 {
+            if data.is_empty() {
+                return ENDOFCHAIN;
+            }
+            let start = sectors.len() as u32;
+            let n = data.len().div_ceil(SECTOR_SIZE);
+            for k in 0..n {
+                let mut sec = [0u8; SECTOR_SIZE];
+                let off = k * SECTOR_SIZE;
+                let take = (data.len() - off).min(SECTOR_SIZE);
+                sec[..take].copy_from_slice(&data[off..off + take]);
+                sectors.push(sec);
+                let next = if k + 1 == n {
+                    ENDOFCHAIN
+                } else {
+                    start + (k as u32) + 1
+                };
+                fat.push(next);
+            }
+            start
+        };
+
+        let mini_stream_start = alloc_chain(&mini_stream);
+        let mini_stream_size = mini_stream.len() as u32;
+
+        let (first_minifat_sec, num_minifat_secs) = if mini_fat.is_empty() {
+            (ENDOFCHAIN, 0u32)
+        } else {
+            let mut mf_bytes = Vec::with_capacity(mini_fat.len().div_ceil(128) * SECTOR_SIZE);
+            for &entry in &mini_fat {
+                mf_bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+            while mf_bytes.len() % SECTOR_SIZE != 0 {
+                mf_bytes.extend_from_slice(&FREESECT.to_le_bytes());
+            }
+            let n = (mf_bytes.len() / SECTOR_SIZE) as u32;
+            let start = alloc_chain(&mf_bytes);
+            (start, n)
+        };
+
+        for (i, (_, data)) in self.streams.iter().enumerate() {
+            if data.len() >= MINI_STREAM_CUTOFF {
+                let start = alloc_chain(data);
+                stream_locs[i] = (start, data.len() as u32, false);
+            }
+        }
+
+        // 3. Build Directory entries (index 0 = Root Entry, indices 1..=N = streams).
+        let total_dir_entries = 1 + self.streams.len();
+        let mut dir_entries: Vec<[u8; 128]> = vec![[0u8; 128]; total_dir_entries];
+        let mut left_kids = vec![NOSTREAM; self.streams.len()];
+        let mut right_kids = vec![NOSTREAM; self.streams.len()];
+        let mut colors = vec![1u8; self.streams.len()];
+        let root_child = if self.streams.is_empty() {
+            NOSTREAM
+        } else {
+            build_rb_tree(
+                0,
+                self.streams.len(),
+                0,
+                &mut left_kids,
+                &mut right_kids,
+                &mut colors,
+            )
+        };
+
+        let root_name: Vec<u16> = "Root Entry".encode_utf16().collect();
+        encode_dir_entry(
+            &mut dir_entries[0],
+            &DirEntrySpec {
+                name_utf16: &root_name,
+                object_type: 5,
+                color: 1,
+                left_sibling: NOSTREAM,
+                right_sibling: NOSTREAM,
+                child: root_child,
+                clsid: &self.root_clsid,
+                start_sector: mini_stream_start,
+                stream_size: mini_stream_size,
+            },
+        );
+
+        let zero_clsid = [0u8; 16];
+        for i in 0..self.streams.len() {
+            let (start_sec, size, _) = stream_locs[i];
+            encode_dir_entry(
+                &mut dir_entries[i + 1],
+                &DirEntrySpec {
+                    name_utf16: &self.streams[i].0,
+                    object_type: 2,
+                    color: colors[i],
+                    left_sibling: left_kids[i],
+                    right_sibling: right_kids[i],
+                    child: NOSTREAM,
+                    clsid: &zero_clsid,
+                    start_sector: start_sec,
+                    stream_size: size,
+                },
+            );
+        }
+
+        let mut dir_bytes = Vec::with_capacity(dir_entries.len().div_ceil(4) * SECTOR_SIZE);
+        for ent in &dir_entries {
+            dir_bytes.extend_from_slice(ent);
+        }
+        while dir_bytes.len() % SECTOR_SIZE != 0 {
+            dir_bytes.extend_from_slice(&[0u8; 128]);
+        }
+        let first_dir_sec = alloc_chain(&dir_bytes);
+
+        // 4. Solve exact FAT and DIFAT sector counts.
+        let base_sectors = sectors.len();
+        let mut num_fat_secs = 1usize;
+        let mut num_difat_secs = 0usize;
+        loop {
+            let total = base_sectors + num_fat_secs + num_difat_secs;
+            let needed_fat = total.div_ceil(128).max(1);
+            let needed_difat = if needed_fat > 109 {
+                (needed_fat - 109).div_ceil(127)
+            } else {
+                0
+            };
+            if needed_fat == num_fat_secs && needed_difat == num_difat_secs {
+                break;
+            }
+            num_fat_secs = needed_fat;
+            num_difat_secs = needed_difat;
+        }
+
+        let mut fat_sec_ids: Vec<u32> = Vec::with_capacity(num_fat_secs);
+        for _ in 0..num_fat_secs {
+            let id = fat.len() as u32;
+            fat.push(FATSECT);
+            fat_sec_ids.push(id);
+        }
+        let difat_start_sec = if num_difat_secs > 0 {
+            fat.len() as u32
+        } else {
+            ENDOFCHAIN
+        };
+        let mut difat_sec_ids: Vec<u32> = Vec::with_capacity(num_difat_secs);
+        for _ in 0..num_difat_secs {
+            let id = fat.len() as u32;
+            fat.push(DIFSECT);
+            difat_sec_ids.push(id);
+        }
+
+        while fat.len() < num_fat_secs * 128 {
+            fat.push(FREESECT);
+        }
+        for f in 0..num_fat_secs {
+            let mut sec = [0u8; SECTOR_SIZE];
+            for j in 0..128 {
+                let v = fat[f * 128 + j];
+                sec[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            sectors.push(sec);
+        }
+
+        for d in 0..num_difat_secs {
+            let mut sec = [0u8; SECTOR_SIZE];
+            for j in 0..127 {
+                let fat_idx = 109 + d * 127 + j;
+                let v = if fat_idx < fat_sec_ids.len() {
+                    fat_sec_ids[fat_idx]
+                } else {
+                    FREESECT
+                };
+                sec[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let next_difat = if d + 1 < num_difat_secs {
+                difat_sec_ids[d + 1]
+            } else {
+                ENDOFCHAIN
+            };
+            sec[508..512].copy_from_slice(&next_difat.to_le_bytes());
+            sectors.push(sec);
+        }
+
+        // 5. Build 512-byte CFB Header.
+        let mut hdr = [0u8; SECTOR_SIZE];
+        hdr[0..8].copy_from_slice(&CFB_MAGIC);
+        write_u16_le(&mut hdr, 24, 0x003e);
+        write_u16_le(&mut hdr, 26, 0x0003);
+        write_u16_le(&mut hdr, 28, 0xfffe);
+        write_u16_le(&mut hdr, 30, 9);
+        write_u16_le(&mut hdr, 32, 6);
+        write_u32_le(&mut hdr, 44, num_fat_secs as u32);
+        write_u32_le(&mut hdr, 48, first_dir_sec);
+        write_u32_le(&mut hdr, 56, MINI_STREAM_CUTOFF as u32);
+        write_u32_le(&mut hdr, 60, first_minifat_sec);
+        write_u32_le(&mut hdr, 64, num_minifat_secs);
+        write_u32_le(&mut hdr, 68, difat_start_sec);
+        write_u32_le(&mut hdr, 72, num_difat_secs as u32);
+        for i in 0..109 {
+            let v = if i < fat_sec_ids.len() {
+                fat_sec_ids[i]
+            } else {
+                FREESECT
+            };
+            write_u32_le(&mut hdr, 76 + i * 4, v);
+        }
+
+        let mut out = Vec::with_capacity((1 + sectors.len()) * SECTOR_SIZE);
+        out.extend_from_slice(&hdr);
+        for sec in &sectors {
+            out.extend_from_slice(sec);
+        }
+        Ok(out)
+    }
+}
+
+impl Default for CfbWriter {
+    fn default() -> CfbWriter {
+        CfbWriter::new()
+    }
+}
+
+/// Parsed read-only view over an OLE2 Compound File Binary v3 container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfbArchive {
+    streams: BTreeMap<String, Vec<u8>>,
+}
+
+impl CfbArchive {
+    /// Parses all top-level streams from a CFB v3 byte slice.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use cfb::{CfbArchive, CfbWriter};
+    ///
+    /// let mut w = CfbWriter::new();
+    /// w.add_stream("data", b"123".to_vec()).unwrap();
+    /// let archive = CfbArchive::parse(&w.finish().unwrap()).unwrap();
+    /// assert_eq!(archive.stream("data").unwrap(), b"123");
+    /// ```
+    pub fn parse(bytes: &[u8]) -> Result<CfbArchive> {
+        let streams = read_cfb_streams_inner(bytes)?;
+        Ok(CfbArchive { streams })
+    }
+
+    /// Returns all streams keyed by name.
+    pub fn streams(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.streams
+    }
+
+    /// Looks up a stream payload by name.
+    pub fn stream(&self, name: &str) -> Option<&[u8]> {
+        self.streams.get(name).map(Vec::as_slice)
+    }
+
+    /// Returns `true` if a stream with `name` exists in the container.
+    pub fn contains(&self, name: &str) -> bool {
+        self.streams.contains_key(name)
+    }
+}
+
+fn read_cfb_streams_inner(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    if bytes.len() < SECTOR_SIZE || bytes[0..8] != CFB_MAGIC {
+        return Err(CfbError::Format(
+            "invalid CFB file: missing OLE2 magic".to_string(),
+        ));
+    }
+    let num_fat_secs = read_u32_le(bytes, 44) as usize;
+    let first_dir_sec = read_u32_le(bytes, 48);
+    let mini_cutoff = read_u32_le(bytes, 56) as usize;
+    let first_minifat_sec = read_u32_le(bytes, 60);
+    let first_difat_sec = read_u32_le(bytes, 68);
+    let num_difat_secs = read_u32_le(bytes, 72) as usize;
+
+    let mut fat_sec_ids: Vec<u32> = Vec::with_capacity(num_fat_secs);
+    for i in 0..109 {
+        if fat_sec_ids.len() == num_fat_secs {
+            break;
+        }
+        let id = read_u32_le(bytes, 76 + i * 4);
+        if id != FREESECT {
+            fat_sec_ids.push(id);
+        }
+    }
+    let mut difat_cur = first_difat_sec;
+    for _ in 0..num_difat_secs {
+        if difat_cur >= DIFSECT {
+            break;
+        }
+        let sec = get_sector(bytes, difat_cur)?;
+        for j in 0..127 {
+            if fat_sec_ids.len() == num_fat_secs {
+                break;
+            }
+            let id = read_u32_le(sec, j * 4);
+            if id != FREESECT {
+                fat_sec_ids.push(id);
+            }
+        }
+        difat_cur = read_u32_le(sec, 508);
+    }
+
+    let mut fat: Vec<u32> = Vec::with_capacity(fat_sec_ids.len() * 128);
+    for &sid in &fat_sec_ids {
+        let sec = get_sector(bytes, sid)?;
+        for j in 0..128 {
+            fat.push(read_u32_le(sec, j * 4));
+        }
+    }
+
+    let mut minifat: Vec<u32> = Vec::new();
+    if first_minifat_sec < DIFSECT {
+        let mf_bytes = read_chain(bytes, &fat, first_minifat_sec, usize::MAX)?;
+        for chunk in mf_bytes.chunks_exact(4) {
+            minifat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+    }
+
+    let dir_bytes = read_chain(bytes, &fat, first_dir_sec, usize::MAX)?;
+    if dir_bytes.len() < 128 {
+        return Err(CfbError::Format("empty CFB directory".to_string()));
+    }
+
+    let root_start = read_u32_le(&dir_bytes, 116);
+    let root_size = read_u32_le(&dir_bytes, 120) as usize;
+    let mini_stream = if root_start < DIFSECT && root_size > 0 {
+        read_chain(bytes, &fat, root_start, root_size)?
+    } else {
+        Vec::new()
+    };
+
+    let mut result = BTreeMap::new();
+    for entry in dir_bytes.chunks_exact(128).skip(1) {
+        if entry[66] != 2 {
+            continue;
+        }
+        let name_byte_len = (read_u16_le(entry, 64) as usize).min(64);
+        if name_byte_len < 2 {
+            continue;
+        }
+        let mut u16s = Vec::with_capacity(name_byte_len / 2);
+        let mut k = 0;
+        while k + 2 <= name_byte_len {
+            let cu = read_u16_le(entry, k);
+            if cu == 0 {
+                break;
+            }
+            u16s.push(cu);
+            k += 2;
+        }
+        let name = String::from_utf16_lossy(&u16s);
+        let start_sec = read_u32_le(entry, 116);
+        let size = read_u32_le(entry, 120) as usize;
+        let data = if size == 0 {
+            Vec::new()
+        } else if size < mini_cutoff {
+            read_mini_chain(&mini_stream, &minifat, start_sec, size)?
+        } else {
+            read_chain(bytes, &fat, start_sec, size)?
+        };
+        result.insert(name, data);
+    }
+    Ok(result)
+}
+
+fn get_sector(bytes: &[u8], sector_id: u32) -> Result<&[u8]> {
+    let off = ((sector_id as usize) + 1)
+        .checked_mul(SECTOR_SIZE)
+        .ok_or_else(|| CfbError::Format("CFB sector offset overflow".to_string()))?;
+    if off + SECTOR_SIZE > bytes.len() {
+        return Err(CfbError::Format(
+            format!(
+            "CFB sector {sector_id} out of bounds"
+        ),
+        ));
+    }
+    Ok(&bytes[off..off + SECTOR_SIZE])
+}
+
+fn read_chain(bytes: &[u8], fat: &[u32], mut sec: u32, max_len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    while sec < DIFSECT && out.len() < max_len {
+        let s = get_sector(bytes, sec)?;
+        let take = (max_len - out.len()).min(SECTOR_SIZE);
+        out.extend_from_slice(&s[..take]);
+        sec = *fat
+            .get(sec as usize)
+            .ok_or_else(|| CfbError::Format("CFB FAT chain out of bounds".to_string()))?;
+        steps += 1;
+        if steps > fat.len() + 1 {
+            return Err(CfbError::Format("CFB FAT cycle detected".to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn read_mini_chain(
+    mini_stream: &[u8],
+    minifat: &[u32],
+    mut sec: u32,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(size);
+    let mut steps = 0usize;
+    while sec < DIFSECT && out.len() < size {
+        let off = (sec as usize) * MINI_SECTOR_SIZE;
+        if off + MINI_SECTOR_SIZE > mini_stream.len() {
+            return Err(CfbError::Format(
+                "CFB mini-sector out of bounds".to_string(),
+            ));
+        }
+        let take = (size - out.len()).min(MINI_SECTOR_SIZE);
+        out.extend_from_slice(&mini_stream[off..off + take]);
+        sec = *minifat
+            .get(sec as usize)
+            .ok_or_else(|| CfbError::Format("CFB MiniFAT out of bounds".to_string()))?;
+        steps += 1;
+        if steps > minifat.len() + 1 {
+            return Err(CfbError::Format("CFB MiniFAT cycle detected".to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn build_rb_tree(
+    lo: usize,
+    hi: usize,
+    depth: usize,
+    left: &mut [u32],
+    right: &mut [u32],
+    colors: &mut [u8],
+) -> u32 {
+    if lo >= hi {
+        return NOSTREAM;
+    }
+    let mid = lo + (hi - lo) / 2;
+    left[mid] = build_rb_tree(lo, mid, depth + 1, left, right, colors);
+    right[mid] = build_rb_tree(mid + 1, hi, depth + 1, left, right, colors);
+    colors[mid] = if lo + 1 == hi && depth % 2 == 1 { 0 } else { 1 };
+    (mid + 1) as u32
+}
+
+struct DirEntrySpec<'a> {
+    name_utf16: &'a [u16],
+    object_type: u8,
+    color: u8,
+    left_sibling: u32,
+    right_sibling: u32,
+    child: u32,
+    clsid: &'a [u8; 16],
+    start_sector: u32,
+    stream_size: u32,
+}
+
+fn encode_dir_entry(dst: &mut [u8; 128], spec: &DirEntrySpec<'_>) {
+    for (i, &cu) in spec.name_utf16.iter().take(31).enumerate() {
+        write_u16_le(dst, i * 2, cu);
+    }
+    let name_bytes = ((spec.name_utf16.len().min(31)) + 1) * 2;
+    write_u16_le(dst, 64, name_bytes as u16);
+    dst[66] = spec.object_type;
+    dst[67] = spec.color;
+    write_u32_le(dst, 68, spec.left_sibling);
+    write_u32_le(dst, 72, spec.right_sibling);
+    write_u32_le(dst, 76, spec.child);
+    dst[80..96].copy_from_slice(spec.clsid);
+    write_u32_le(dst, 116, spec.start_sector);
+    write_u32_le(dst, 120, spec.stream_size);
+}
+
+fn cmp_cfb_name(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        for (&ca, &cb) in a.iter().zip(b.iter()) {
+            let ua = if (b'a' as u16..=b'z' as u16).contains(&ca) {
+                ca - 32
+            } else {
+                ca
+            };
+            let ub = if (b'a' as u16..=b'z' as u16).contains(&cb) {
+                cb - 32
+            } else {
+                cb
+            };
+            if ua != ub {
+                return ua.cmp(&ub);
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_mini_and_regular_streams() {
+        let mut w = CfbWriter::new();
+        let big = vec![0xabu8; 12_345];
+        w.add_stream("alpha", b"mini stream".to_vec()).unwrap();
+        w.add_stream("beta", big.clone()).unwrap();
+        w.add_stream("empty", Vec::new()).unwrap();
+        let bytes = w.finish().unwrap();
+
+        let archive = CfbArchive::parse(&bytes).unwrap();
+        assert_eq!(archive.stream("alpha").unwrap(), b"mini stream");
+        assert_eq!(archive.stream("beta").unwrap(), big.as_slice());
+        assert!(archive.stream("empty").unwrap().is_empty());
+    }
+}

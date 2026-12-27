@@ -1,0 +1,17 @@
+use std::bench::{Bencher, black_box};
+
+use cfb::{CfbArchive, CfbWriter};
+
+#[bench]
+fn cfb_write_and_parse_16k(b: &mut Bencher) {
+    let payload = vec![0x11u8; 16 * 1024];
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut w = CfbWriter::new();
+        w.add_stream("mini", b"hello".to_vec()).unwrap();
+        w.add_stream("data", black_box(payload.clone())).unwrap();
+        let raw = w.finish().unwrap();
+        let parsed = CfbArchive::parse(black_box(&raw)).unwrap();
+        black_box(parsed.streams().len())
+    });
+}
