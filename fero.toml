@@ -1,6 +1,6 @@
 [package]
 name = "cfb"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Fero OLE2 Compound File Binary (CFB v3) container reader and writer"
 license = "MIT"
 repository = "https://github.com/fero-crates/cfb"
@@ -9,4 +9,4 @@ categories = ["encoding", "filesystem"]
 keywords = ["cfb", "ole2", "msi", "compound-file", "binary"]
 
 [dependencies]
-errors = "0.1"
+errors = "0.1.1"
