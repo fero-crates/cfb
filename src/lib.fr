@@ -87,6 +87,25 @@ impl CfbWriter {
     /// Serializes the CFB v3 container into a byte vector.
     pub fn finish(mut self) -> Result<Vec<u8>> {
         self.streams.sort_by(|a, b| cmp_cfb_name(&a.0, &b.0));
+        for pair in self.streams.windows(2) {
+            if cmp_cfb_name(&pair[0].0, &pair[1].0).is_eq() {
+                return Err(CfbError::Format(
+                    format!(
+                        "CFB stream `{}` added twice",
+                        String::from_utf16_lossy(&pair[1].0)
+                    ),
+                ));
+            }
+        }
+        // The size of a version 3 stream has 31 bits.
+        if let Some((name, _)) = self.streams.iter().find(|s| s.1.len() > i32::MAX as usize) {
+            return Err(CfbError::Format(
+                format!(
+                    "CFB stream `{}` is over 2 GiB",
+                    String::from_utf16_lossy(name)
+                ),
+            ));
+        }
 
         // 1. Build Mini-Stream and MiniFAT for streams smaller than 4096 bytes.
         let mut mini_stream: Vec<u8> = Vec::new();
@@ -177,10 +196,18 @@ impl CfbWriter {
         let root_child = if self.streams.is_empty() {
             NOSTREAM
         } else {
+            // All levels but the last one are full. The nodes of a last level with gaps are red,
+            // so that every path has the same number of black ones.
+            let count = self.streams.len();
+            let red_level = if (count + 1).is_power_of_two() {
+                usize::MAX
+            } else {
+                count.ilog2() as usize
+            };
             build_rb_tree(
                 0,
-                self.streams.len(),
-                0,
+                count,
+                (0, red_level),
                 &mut left_kids,
                 &mut right_kids,
                 &mut colors,
@@ -346,7 +373,7 @@ pub struct CfbArchive {
 }
 
 impl CfbArchive {
-    /// Parses all top-level streams from a CFB v3 byte slice.
+    /// Parses all streams from a CFB v3 byte slice, also those inside storages.
     ///
     /// # Examples
     ///
@@ -363,19 +390,30 @@ impl CfbArchive {
         Ok(CfbArchive { streams })
     }
 
-    /// Returns all streams keyed by name.
+    /// Returns all streams keyed by name; a stream inside a storage as `storage/name`.
     pub fn streams(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.streams
     }
 
-    /// Looks up a stream payload by name.
+    /// Looks up a stream payload by name or `storage/name`. The name alone also finds a stream
+    /// inside a storage, if there is only one of that name.
     pub fn stream(&self, name: &str) -> Option<&[u8]> {
-        self.streams.get(name).map(Vec::as_slice)
+        if let Some(data) = self.streams.get(name) {
+            return Some(data);
+        }
+        let mut inside = self
+            .streams
+            .iter()
+            .filter(|(path, _)| path.rsplit('/').next() == Some(name));
+        match (inside.next(), inside.next()) {
+            (Some((_, data)), None) => Some(data),
+            _ => None,
+        }
     }
 
     /// Returns `true` if a stream with `name` exists in the container.
     pub fn contains(&self, name: &str) -> bool {
-        self.streams.contains_key(name)
+        self.stream(name).is_some()
     }
 }
 
@@ -385,6 +423,16 @@ fn read_cfb_streams_inner(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             "invalid CFB file: missing OLE2 magic".to_string(),
         ));
     }
+    let shifts = (read_u16_le(bytes, 30), read_u16_le(bytes, 32));
+    if shifts != (9, 6) {
+        return Err(CfbError::Format(
+            format!(
+                "CFB version {} with sectors of 2^{} bytes is not supported",
+                read_u16_le(bytes, 26),
+                shifts.0
+            ),
+        ));
+    }
     let num_fat_secs = read_u32_le(bytes, 44) as usize;
     let first_dir_sec = read_u32_le(bytes, 48);
     let mini_cutoff = read_u32_le(bytes, 56) as usize;
@@ -392,6 +440,12 @@ fn read_cfb_streams_inner(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let first_difat_sec = read_u32_le(bytes, 68);
     let num_difat_secs = read_u32_le(bytes, 72) as usize;
 
+    let num_sectors = bytes.len() / SECTOR_SIZE;
+    if num_fat_secs > num_sectors || num_difat_secs > num_sectors {
+        return Err(CfbError::Format(
+            "CFB header asks for more sectors than there are".to_string(),
+        ));
+    }
     let mut fat_sec_ids: Vec<u32> = Vec::with_capacity(num_fat_secs);
     for i in 0..109 {
         if fat_sec_ids.len() == num_fat_secs {
@@ -428,15 +482,17 @@ fn read_cfb_streams_inner(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         }
     }
 
+    // No two chains of a valid file share a sector, so the streams cannot hold more than it.
+    let mut used = vec![false; num_sectors];
     let mut minifat: Vec<u32> = Vec::new();
     if first_minifat_sec < DIFSECT {
-        let mf_bytes = read_chain(bytes, &fat, first_minifat_sec, usize::MAX)?;
+        let mf_bytes = read_chain(bytes, &fat, &mut used, first_minifat_sec, usize::MAX)?;
         for chunk in mf_bytes.chunks_exact(4) {
             minifat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
     }
 
-    let dir_bytes = read_chain(bytes, &fat, first_dir_sec, usize::MAX)?;
+    let dir_bytes = read_chain(bytes, &fat, &mut used, first_dir_sec, usize::MAX)?;
     if dir_bytes.len() < 128 {
         return Err(CfbError::Format("empty CFB directory".to_string()));
     }
@@ -444,43 +500,93 @@ fn read_cfb_streams_inner(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let root_start = read_u32_le(&dir_bytes, 116);
     let root_size = read_u32_le(&dir_bytes, 120) as usize;
     let mini_stream = if root_start < DIFSECT && root_size > 0 {
-        read_chain(bytes, &fat, root_start, root_size)?
+        read_chain(bytes, &fat, &mut used, root_start, root_size)?
     } else {
         Vec::new()
     };
 
+    let mut mini_used = vec![false; mini_stream.len() / MINI_SECTOR_SIZE];
+    let paths = storage_paths(&dir_bytes);
     let mut result = BTreeMap::new();
-    for entry in dir_bytes.chunks_exact(128).skip(1) {
+    for (i, entry) in dir_bytes.chunks_exact(128).enumerate().skip(1) {
         if entry[66] != 2 {
             continue;
         }
-        let name_byte_len = (read_u16_le(entry, 64) as usize).min(64);
-        if name_byte_len < 2 {
+        let name = entry_name(entry);
+        if name.is_empty() {
             continue;
         }
-        let mut u16s = Vec::with_capacity(name_byte_len / 2);
-        let mut k = 0;
-        while k + 2 <= name_byte_len {
-            let cu = read_u16_le(entry, k);
-            if cu == 0 {
-                break;
-            }
-            u16s.push(cu);
-            k += 2;
-        }
-        let name = String::from_utf16_lossy(&u16s);
+        let name = match &paths[i] {
+            Some(path) if !path.is_empty() => format!("{path}/{name}"),
+            _ => name,
+        };
         let start_sec = read_u32_le(entry, 116);
         let size = read_u32_le(entry, 120) as usize;
         let data = if size == 0 {
             Vec::new()
         } else if size < mini_cutoff {
-            read_mini_chain(&mini_stream, &minifat, start_sec, size)?
+            read_mini_chain(&mini_stream, &minifat, &mut mini_used, start_sec, size)?
         } else {
-            read_chain(bytes, &fat, start_sec, size)?
+            read_chain(bytes, &fat, &mut used, start_sec, size)?
         };
+        if data.len() != size {
+            return Err(CfbError::Format(
+                format!("CFB stream `{name}` is shorter than its size"),
+            ));
+        }
         result.insert(name, data);
     }
     Ok(result)
+}
+
+fn entry_name(entry: &[u8]) -> String {
+    let len = (read_u16_le(entry, 64) as usize).min(64);
+    let units: Vec<u16> = entry[..len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// For each directory entry the path of the storage it is in; empty for the root, and `None` for
+/// an entry that no storage names.
+fn storage_paths(dir: &[u8]) -> Vec<Option<String>> {
+    let entries: Vec<&[u8]> = dir.chunks_exact(128).collect();
+    let mut paths: Vec<Option<String>> = vec![None; entries.len()];
+    let mut stack = vec![(read_u32_le(entries[0], 76), String::new())];
+    while let Some((id, path)) = stack.pop() {
+        let i = id as usize;
+        if i == 0 || i >= entries.len() || paths[i].is_some() {
+            continue;
+        }
+        let entry = entries[i];
+        if entry[66] == 1 {
+            let name = entry_name(entry);
+            let inside = if path.is_empty() {
+                name
+            } else {
+                format!("{path}/{name}")
+            };
+            stack.push((read_u32_le(entry, 76), inside));
+        }
+        stack.push((read_u32_le(entry, 68), path.clone()));
+        stack.push((read_u32_le(entry, 72), path.clone()));
+        paths[i] = Some(path);
+    }
+    paths
+}
+
+/// Marks a sector of a chain; an error when a chain already went through it.
+fn mark_used(used: &mut [bool], sec: u32) -> Result<()> {
+    match used.get_mut(sec as usize) {
+        Some(u) if !*u => {
+            *u = true;
+            Ok(())
+        }
+        Some(_) => Err(CfbError::Format(format!("CFB sector {sec} is used twice"))),
+        None => Err(CfbError::Format(format!("CFB sector {sec} out of bounds"))),
+    }
 }
 
 fn get_sector(bytes: &[u8], sector_id: u32) -> Result<&[u8]> {
@@ -497,20 +603,22 @@ fn get_sector(bytes: &[u8], sector_id: u32) -> Result<&[u8]> {
     Ok(&bytes[off..off + SECTOR_SIZE])
 }
 
-fn read_chain(bytes: &[u8], fat: &[u32], mut sec: u32, max_len: usize) -> Result<Vec<u8>> {
+fn read_chain(
+    bytes: &[u8],
+    fat: &[u32],
+    used: &mut [bool],
+    mut sec: u32,
+    max_len: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut steps = 0usize;
     while sec < DIFSECT && out.len() < max_len {
         let s = get_sector(bytes, sec)?;
+        mark_used(used, sec)?;
         let take = (max_len - out.len()).min(SECTOR_SIZE);
         out.extend_from_slice(&s[..take]);
         sec = *fat
             .get(sec as usize)
             .ok_or_else(|| CfbError::Format("CFB FAT chain out of bounds".to_string()))?;
-        steps += 1;
-        if steps > fat.len() + 1 {
-            return Err(CfbError::Format("CFB FAT cycle detected".to_string()));
-        }
     }
     Ok(out)
 }
@@ -518,27 +626,19 @@ fn read_chain(bytes: &[u8], fat: &[u32], mut sec: u32, max_len: usize) -> Result
 fn read_mini_chain(
     mini_stream: &[u8],
     minifat: &[u32],
+    used: &mut [bool],
     mut sec: u32,
     size: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(size);
-    let mut steps = 0usize;
+    let mut out = Vec::with_capacity(size.min(mini_stream.len()));
     while sec < DIFSECT && out.len() < size {
+        mark_used(used, sec)?;
         let off = (sec as usize) * MINI_SECTOR_SIZE;
-        if off + MINI_SECTOR_SIZE > mini_stream.len() {
-            return Err(CfbError::Format(
-                "CFB mini-sector out of bounds".to_string(),
-            ));
-        }
         let take = (size - out.len()).min(MINI_SECTOR_SIZE);
         out.extend_from_slice(&mini_stream[off..off + take]);
         sec = *minifat
             .get(sec as usize)
             .ok_or_else(|| CfbError::Format("CFB MiniFAT out of bounds".to_string()))?;
-        steps += 1;
-        if steps > minifat.len() + 1 {
-            return Err(CfbError::Format("CFB MiniFAT cycle detected".to_string()));
-        }
     }
     Ok(out)
 }
@@ -546,7 +646,7 @@ fn read_mini_chain(
 fn build_rb_tree(
     lo: usize,
     hi: usize,
-    depth: usize,
+    (depth, red_level): (usize, usize),
     left: &mut [u32],
     right: &mut [u32],
     colors: &mut [u8],
@@ -555,9 +655,10 @@ fn build_rb_tree(
         return NOSTREAM;
     }
     let mid = lo + (hi - lo) / 2;
-    left[mid] = build_rb_tree(lo, mid, depth + 1, left, right, colors);
-    right[mid] = build_rb_tree(mid + 1, hi, depth + 1, left, right, colors);
-    colors[mid] = if lo + 1 == hi && depth % 2 == 1 { 0 } else { 1 };
+    let below = (depth + 1, red_level);
+    left[mid] = build_rb_tree(lo, mid, below, left, right, colors);
+    right[mid] = build_rb_tree(mid + 1, hi, below, left, right, colors);
+    colors[mid] = if depth == red_level { 0 } else { 1 };
     (mid + 1) as u32
 }
 
@@ -643,5 +744,109 @@ mod tests {
         assert_eq!(archive.stream("alpha").unwrap(), b"mini stream");
         assert_eq!(archive.stream("beta").unwrap(), big.as_slice());
         assert!(archive.stream("empty").unwrap().is_empty());
+    }
+    /// Where directory entry `i` of a small file starts: the directory is one chain without gaps.
+    fn dir_at(bytes: &[u8], i: usize) -> usize {
+        (read_u32_le(bytes, 48) as usize + 1) * SECTOR_SIZE + i * 128
+    }
+
+    #[test]
+    fn streams_that_share_sectors_are_an_error() {
+        let mut w = CfbWriter::new();
+        w.add_stream("a", vec![1u8; 5000]).unwrap();
+        w.add_stream("b", vec![2u8; 5000]).unwrap();
+        w.add_stream("c", vec![3u8; 100]).unwrap();
+        w.add_stream("d", vec![4u8; 100]).unwrap();
+        let good = w.finish().unwrap();
+        assert!(CfbArchive::parse(&good).is_ok());
+        for (from, to) in [(1, 2), (3, 4)] {
+            let mut bad = good.clone();
+            let start = read_u32_le(&bad, dir_at(&bad, from) + 116);
+            let at = dir_at(&bad, to) + 116;
+            write_u32_le(&mut bad, at, start);
+            assert!(CfbArchive::parse(&bad).is_err());
+        }
+        // More than the chain holds, and counts in the header that cannot be true
+        let mut long = good.clone();
+        let at = dir_at(&long, 1) + 120;
+        write_u32_le(&mut long, at, 6000);
+        assert!(CfbArchive::parse(&long).is_err());
+        for at in [44, 72] {
+            let mut bad = good.clone();
+            write_u32_le(&mut bad, at, 0xffff_ffff);
+            assert!(CfbArchive::parse(&bad).is_err());
+        }
+        // Sectors of 4096 bytes
+        let mut v4 = good.clone();
+        write_u16_le(&mut v4, 30, 12);
+        assert!(CfbArchive::parse(&v4).is_err());
+    }
+
+    #[test]
+    fn streams_in_storages_have_paths() {
+        let mut w = CfbWriter::new();
+        for name in ["s1", "s2", "x1", "x2"] {
+            w.add_stream(name, name.as_bytes().to_vec()).unwrap();
+        }
+        let mut bytes = w.finish().unwrap();
+        // Make s1 and s2 storages, and x1 and x2 the only stream in each, both named "x".
+        let node = |bytes: &mut Vec<u8>, i: usize, kids: [u32; 3]| {
+            let at = dir_at(bytes, i);
+            for (k, id) in kids.iter().enumerate() {
+                write_u32_le(bytes, at + 68 + k * 4, *id);
+            }
+        };
+        node(&mut bytes, 0, [NOSTREAM, NOSTREAM, 1]);
+        node(&mut bytes, 1, [NOSTREAM, 2, 3]);
+        node(&mut bytes, 2, [NOSTREAM, NOSTREAM, 4]);
+        node(&mut bytes, 3, [NOSTREAM, NOSTREAM, NOSTREAM]);
+        node(&mut bytes, 4, [NOSTREAM, NOSTREAM, NOSTREAM]);
+        for i in 1..=2 {
+            let at = dir_at(&bytes, i);
+            bytes[at + 66] = 1;
+        }
+        let at = dir_at(&bytes, 4);
+        write_u16_le(&mut bytes, at + 2, 0);
+        let one = CfbArchive::parse(&bytes).unwrap();
+        assert_eq!(one.stream("s1/x1").unwrap(), b"x1");
+        assert_eq!(one.stream("x1").unwrap(), b"x1");
+        assert_eq!(one.stream("s2/x").unwrap(), b"x2");
+        let at = dir_at(&bytes, 3);
+        write_u16_le(&mut bytes, at + 2, 0);
+        let both = CfbArchive::parse(&bytes).unwrap();
+        assert_eq!(both.streams().len(), 2);
+        assert_eq!(both.stream("s1/x").unwrap(), b"x1");
+        assert!(both.stream("x").is_none());
+    }
+
+    /// Checks the rules of a red-black tree and returns the number of black nodes on each path.
+    fn blacks(bytes: &[u8], id: u32, red_parent: bool) -> usize {
+        if id == NOSTREAM {
+            return 0;
+        }
+        let at = dir_at(bytes, id as usize);
+        let red = bytes[at + 67] == 0;
+        assert!(!(red && red_parent));
+        let left = blacks(bytes, read_u32_le(bytes, at + 68), red);
+        let right = blacks(bytes, read_u32_le(bytes, at + 72), red);
+        assert_eq!(left, right);
+        left + usize::from(!red)
+    }
+
+    #[test]
+    fn directory_is_a_red_black_tree() {
+        for n in 1..40 {
+            let mut w = CfbWriter::new();
+            for i in 0..n {
+                w.add_stream(&format!("s{i}"), Vec::new()).unwrap();
+            }
+            let bytes = w.finish().unwrap();
+            let child = read_u32_le(&bytes, dir_at(&bytes, 0) + 76);
+            assert!(blacks(&bytes, child, true) > 0);
+        }
+        let mut w = CfbWriter::new();
+        w.add_stream("a", Vec::new()).unwrap();
+        w.add_stream("A", Vec::new()).unwrap();
+        assert!(w.finish().is_err());
     }
 }
